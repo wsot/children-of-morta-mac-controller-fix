@@ -1,0 +1,189 @@
+# AGENTS.md — Children of Morta macOS Controller Fix
+
+Reference notes for maintaining, updating, or extending controller support in `children-of-morta` (macOS Steam version).
+
+---
+
+## 1. Repository & Target Layout
+
+Files under `Contents/` map directly inside Steam's `ChildrenOfMorta.app` (`~/Library/Application Support/Steam/steamapps/common/ChildrenOfMorta/ChildrenOfMorta.app/`):
+
+- `Contents/Frameworks/libSDL3.dylib` — universal (`x86_64` + `arm64`) official **SDL3**
+- `Contents/Resources/gamecontrollerdb.txt` — mapping database from [`mdqinc/SDL_GameControllerDB`](https://github.com/mdqinc/SDL_GameControllerDB)
+- `Contents/Resources/Data/Managed/Rewired_OSX.dll` — SDL3-backed replacement Rewired macOS plugin
+- `src/Rewired_OSX.cs` — C# source for `Rewired_OSX.dll`
+- `README.md` — end-user installation and revert instructions
+- `AGENTS.md` — this file
+
+Never commit `Rewired_OSX.dll.orig` or `.DS_Store` files.
+
+### Current Pinned Versions & Checksums
+- **SDL3:** `3.4.22`
+  - Source DMG: `https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.dmg`
+  - DMG SHA-256: `9f5e89a9280b25ed82fc74f647d56fc75e5aac10da3e79851db43c9725365231`
+  - Binary path inside DMG: `SDL3.xcframework/macos-arm64_x86_64/SDL3.framework/Versions/A/SDL3`
+- **gamecontrollerdb.txt:** `https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/master/gamecontrollerdb.txt`
+
+### Critical Target Constraints
+- `ChildrenOfMorta.app/Contents/MacOS/Children of Morta` and `Frameworks/UnityPlayer.dylib` are **`x86_64`** Mach-O binaries (Unity `2019.2.15f1`, MonoBleedingEdge, running via Rosetta 2 on Apple Silicon). **`libSDL3.dylib` MUST include an `x86_64` slice.** Never copy `arm64`-only Homebrew libraries (`/opt/homebrew/opt/sdl3/lib/libSDL3.dylib`) into `Frameworks/`.
+- The app bundle, executable, and `UnityPlayer.dylib` are **completely unsigned**. **Do NOT sign `ChildrenOfMorta.app`, `MacOS/Children of Morta`, or `Frameworks/UnityPlayer.dylib` with Hardened Runtime**, or Mono's JIT will crash.
+- Keep `libSDL3.dylib` at the exact path `Contents/Frameworks/libSDL3.dylib` because `Rewired_OSX.dll` P/Invokes `@executable_path/../Frameworks/libSDL3.dylib`.
+- Do **not** leave backup `.dll` files inside `Resources/Data/Managed/` (store backups outside `Managed/`, e.g. `Resources/Data/Rewired_OSX.dll.orig`).
+- Leave `libSDL3.dylib` untouched (do not run `install_name_tool` on it) so its shipped signature stays intact; `dlopen` resolves `@executable_path/../Frameworks/libSDL3.dylib` directly even with SDL3's `@rpath/SDL3.framework/Versions/A/SDL3` install name.
+
+---
+
+## 2. Reverse-Engineered Children of Morta / Rewired Behavior
+
+Children of Morta ships with **Rewired** (`Rewired_Core.dll` + `Rewired_OSX.dll`) targeting Mono 4.x (`mscorlib.dll` v4.0.0.0).
+
+Key invariants from inspecting `Rewired_Core.dll`, `Rewired_OSX.dll`, `Assembly-CSharp.dll`, and `Resources/Data/StreamingAssets/AssetBundles/core`:
+
+1. **`Rewired.InputManager` configuration (`AssetBundles/core`):**
+   - `osx_primaryInputSource = 0` (`Native`)
+   - `alwaysUseUnityInput = 0`
+   - `platformVars_osxStandalone = { disableKeyboard: 0, ignoreInputWhenAppNotInFocus: 1 }`
+2. **Only entrypoint into `Rewired_OSX.dll`:**
+   - `Assembly-CSharp.dll::Rewired.Utils.ExternalTools.GetPlatformInitializer()` calls `Rewired.Utils.Platforms.OSX.Main.GetPlatformInitializer()`.
+   - `Rewired_Core.dll` declares `[assembly: InternalsVisibleTo("Rewired_OSX")]`, so `Rewired_OSX.dll` can subclass `Rewired.PlatformInitializer` and `Rewired.PlatformInputManager` and implement `Rewired.Interfaces.IInputManagerJoystick`, `IInputManagerJoystickPublic`, `IInputSource`, and `IElementIdentifierTool` without touching `Rewired_Core.dll`, `Assembly-CSharp.dll`, or any Unity assets.
+3. **Why the original 2019 `Rewired_OSX.dll` fails on modern macOS:**
+   - Uses legacy raw `IOKit` `IOHIDManager` and `ForceFeedback.framework` (`FFCreateDevice`), with no `GameController.framework` (`GCController`) or `CoreHaptics` support.
+   - Its 2019 `ControllerDataFiles.asset` lacks hardware maps for PS5 DualSense / DualSense Edge, Xbox Series X|S, newer Xbox One BT firmwares, and modern macOS generic/MFi controllers.
+4. **Template gate (`Assembly-CSharp.dll::Zyklus.InputHandling.RewiredAPI.TryAddRewiredController`):**
+   - Calls `controller.GetTemplate<IGamepadTemplate>()` and **silently rejects** any controller returning `null`.
+5. **Button glyphs (`Zyklus.InputHandling.RewiredAPI.GetGamepadControllerType`):**
+   - Compares `gamepad.controller.name` (copied from `IInputManagerJoystickPublic.name` in `Rewired.Joystick..ctor(BridgedController)`) against `hardware_maps_` serialized in `AssetBundles/core`:
+     - `"Sony DualShock 3"` → `ControllerEnum.PS4Controller` (PlayStation glyphs)
+     - `"Sony DualShock 4"` → `ControllerEnum.PS4Controller` (PlayStation glyphs)
+     - `"Xbox 360 Controller"` → `ControllerEnum.XboxController` (Xbox glyphs)
+     - `"Xbox One Controller"` → `ControllerEnum.XboxController` (Xbox glyphs)
+     - `"Joy-Con™ (L)"`, `"Joy-Con™ (R)"`, `"Nintendo Switch Console™"`, `"Joy-Con™ (Dual)"` → `ControllerEnum.SwitchController`
+     - Any other name → falls back to `ControllerEnum.XboxController`
+6. **Built-in `StandardizedGamepad` resolution (`Rewired_Core.dll::ControllerDataFiles.GetHardwareJoystickMap_InputManager`):**
+   - When `BridgedControllerHWInfo.inputSource == InputSource.SDL2` (`0x13`) and `hw_isSDL2Gamepad == true`, `Rewired_Core.dll` automatically resolves `StandardizedGamepad` (`04c23ab3-2b99-4404-a5c4-f0df7e62938f`), which maps to `GamepadTemplate` (`83b427e4-086f-47f3-bb06-be266abd1ca5`) and satisfies `TryAddRewiredController`.
+   - `RewiredAPI` uses these `IGamepadTemplate` members: `get_a`, `get_b`, `get_x`, `get_y`, `get_leftBumper`, `get_rightBumper`, `get_leftTrigger`, `get_rightTrigger`, `get_back`, `get_start`, `get_leftStick`, `get_rightStick`, `get_dPad`.
+7. **Exact `StandardizedGamepad.sdl2_OSX` layout (`AssetBundles/core`):**
+   - **6 Axes:**
+     - `0`: Left Stick X (`-1..1`)
+     - `1`: Left Stick Y (`-1..1`, **`invert = 1` in Rewired asset**)
+     - `2`: Right Stick X (`-1..1`)
+     - `3`: Right Stick Y (`-1..1`, **`invert = 1` in Rewired asset**)
+     - `4`: Left Trigger (`0..1`)
+     - `5`: Right Trigger (`0..1`)
+   - **CRITICAL:** Do **not** pre-invert Y axes in `Rewired_OSX.dll` — Rewired already applies `invert = 1` on axes `1` and `3`.
+   - **15 Buttons:**
+     - `0`: South (A / Cross) — SDL btn `0`
+     - `1`: East (B / Circle) — SDL btn `1`
+     - `2`: West (X / Square) — SDL btn `2`
+     - `3`: North (Y / Triangle) — SDL btn `3`
+     - `4`: L1 / LB — SDL btn `9`
+     - `5`: R1 / RB — SDL btn `10`
+     - `6`: Back / Share — SDL btn `4` (OR `20` Touchpad click on PS4/PS5)
+     - `7`: Start / Options — SDL btn `6`
+     - `8`: Special / Guide — SDL btn `5`
+     - `9`: L3 — SDL btn `7`
+     - `10`: R3 — SDL btn `8`
+     - `11`: D-Pad Up — SDL btn `11`
+     - `12`: D-Pad Right — SDL btn `14`
+     - `13`: D-Pad Down — SDL btn `12`
+     - `14`: D-Pad Left — SDL btn `13`
+8. **Vibration:**
+   - `Rewired.Joystick.UpdateLocalControllerVibration()` calls `IInputManagerJoystickPublic.SetVibration(float amount, int motorIndex)` for motor `0` (low-frequency) and motor `1` (high-frequency), and `StopVibration()`.
+
+---
+
+## 3. Architecture of `src/Rewired_OSX.cs`
+
+- **Initialization (`Sdl3PlatformInputManager.Initialize`):**
+  - Sets SDL3 hints **before** calling `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` (never initializes `SDL_INIT_VIDEO`):
+    - `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS = "1"` (**mandatory** when `SDL_INIT_VIDEO` is not initialized)
+    - `SDL_MAC_BACKGROUND_APP = "1"` (avoid fighting Unity over foreground activation)
+    - `SDL_JOYSTICK_ENHANCED_REPORTS = "1"` (enables Bluetooth PS4/PS5 rumble)
+    - `SDL_JOYSTICK_MFI = "1"` (enables macOS `GCController` / MFi controllers)
+    - `SDL_JOYSTICK_HIDAPI = "1"` plus `HIDAPI_PS3`, `HIDAPI_PS4`, `HIDAPI_PS5`, `HIDAPI_XBOX`, `HIDAPI_XBOX_ONE`, `HIDAPI_XBOX_360 = "1"`
+    - `SDL_JOYSTICK_IOKIT = "1"` (raw HID fallback)
+  - Loads `Resources/gamecontrollerdb.txt` via `Path.GetFullPath(Path.Combine(Application.dataPath, "../gamecontrollerdb.txt"))` (with fallback relative to `AppDomain.CurrentDomain.BaseDirectory` for standalone tests).
+  - Calls `ScanAndUpdateDevices()` immediately so already-connected controllers are registered at startup.
+- **P/Invoke marshalling invariants:**
+  - All P/Invokes use `CallingConvention = CallingConvention.Cdecl` and `Lib = "@executable_path/../Frameworks/libSDL3.dylib"`.
+  - Every C99 `bool` return/parameter **must** carry `[return: MarshalAs(UnmanagedType.I1)]` / `[MarshalAs(UnmanagedType.I1)]` (1 byte, not Win32 4-byte `BOOL`).
+  - Every `const char *` return (`SDL_GetGamepadName`, `SDL_GetJoystickName`, `SDL_GetError`) returns `IntPtr` and is decoded via `Sdl3.ReadUtf8()` (never `return string`, which makes Mono attempt to `free()` SDL-owned strings).
+  - `SdlGuid` uses 16 explicit `byte` fields (`b0..b15`) so `x86_64` SysV ABI returns the 16-byte struct cleanly by value in `RAX:RDX`.
+  - Always `SDL_free()` the pointer returned by `SDL_GetJoysticks()`.
+- **Canonical naming (`ResolveCanonicalName`):**
+  - PS4 (`SDL_GAMEPAD_TYPE_PS4` or `054c:{05c4,09cc,0ba0}`) and PS5 (`SDL_GAMEPAD_TYPE_PS5` or `054c:{0ce6,0df2}`) → `"Sony DualShock 4"`
+  - PS3 (`SDL_GAMEPAD_TYPE_PS3` or `054c:0268`) → `"Sony DualShock 3"`
+  - Xbox One / Series X|S (`SDL_GAMEPAD_TYPE_XBOXONE` or `045e:{02d1,02dd,02e0,02e3,02ea,02fd,0b00,0b05,0b12,0b13,0b20,0b22}`) → `"Xbox One Controller"`
+  - Xbox 360 (`SDL_GAMEPAD_TYPE_XBOX360` or `045e:{028e,028f,02a1,0719}`) → `"Xbox 360 Controller"`
+  - All other pads (MFi, generic, Switch, unknown) → cleaned SDL device name (or `"Generic Gamepad"` if empty) → falls back to `ControllerEnum.XboxController`.
+- **Generic / raw HID fallback:**
+  - Devices where `SDL_IsGamepad(id)` is `false` are opened with `SDL_OpenJoystick(id)`.
+  - Non-gamepad HID devices with `< 2` axes or `< 4` buttons are closed and added to `_ignoredIds` so they are not re-probed every frame (pruned when disconnected).
+  - Valid raw joysticks still set `hw_isSDL2Gamepad = true` so Rewired maps them through `StandardizedGamepad`, translating axes `0..3` (and `4..5` or buttons `6/7` for triggers), buttons `0..12`, and hat `0` (`UP/RIGHT/DOWN/LEFT`) into the 6-axis/15-button layout.
+- **PlayStation touchpad:**
+  - `buttonValues[6]` ORs `SDL_GAMEPAD_BUTTON_BACK (4)` and `SDL_GAMEPAD_BUTTON_TOUCHPAD (20)`.
+- **Dual-motor rumble:**
+  - Clamps motor levels `[0, 1]` to `ushort` `0..65535` and calls `SDL_RumbleGamepad` (or `SDL_RumbleJoystick`) with `duration_ms = 60000` (or `0` when both motors are `0`).
+- **Multiple identical controllers:**
+  - `BuildUniqueInstanceGuid()` mixes a duplicate counter into bytes `12..15` if two connected pads report the same SDL GUID.
+
+---
+
+## 4. Recipes for Common Updates
+
+- **Update controller mappings only:** Replace `Contents/Resources/gamecontrollerdb.txt` from `mdqinc/SDL_GameControllerDB` and run `xattr -c`.
+- **Update SDL3:** Download the latest official universal `SDL3-*.dmg` from `libsdl-org/SDL` releases, mount read-only (`hdiutil attach -nobrowse -readonly`), copy `SDL3.xcframework/macos-arm64_x86_64/SDL3.framework/Versions/A/SDL3` to `Contents/Frameworks/libSDL3.dylib`, detach, run `chmod 755` and `xattr -c`. Do not run `install_name_tool`.
+- **Add a new PlayStation / Xbox / third-party controller:**
+  - If SDL3 classifies its `SDL_GamepadType` automatically (or via `gamecontrollerdb.txt`), it already works with the right glyphs.
+  - If SDL3 reports `UNKNOWN` or `STANDARD` for a licensed PS4/PS5/PS3/Xbox pad, add its `(vid, pid)` to `ResolveCanonicalName()` in `src/Rewired_OSX.cs` (and add its mapping to `gamecontrollerdb.txt` if missing), then rebuild `Contents/Resources/Data/Managed/Rewired_OSX.dll`.
+- **Optional Nintendo Switch glyph support:**
+  - Returning `"Joy-Con™ (Dual)"` triggers `ControllerEnum.SwitchController` glyphs in `RewiredAPI.GetGamepadControllerType()`.
+  - Caveat: SDL3 maps gamepad buttons **positionally** (`SOUTH` = Switch `B`, `EAST` = Switch `A`), so verify whether the game's Switch prompts expect positional or label-matched buttons before enabling Switch glyphs.
+
+---
+
+## 5. Build Command
+
+Compile `src/Rewired_OSX.cs` with Mono `mcs` against the game's exact `Managed/` assemblies:
+
+```bash
+COM_MANAGED="$HOME/Library/Application Support/Steam/steamapps/common/ChildrenOfMorta/ChildrenOfMorta.app/Contents/Resources/Data/Managed"
+
+mcs -target:library -optimize+ -nostdlib -noconfig \
+  -r:"$COM_MANAGED/mscorlib.dll" \
+  -r:"$COM_MANAGED/System.dll" \
+  -r:"$COM_MANAGED/System.Core.dll" \
+  -r:"$COM_MANAGED/Rewired_Core.dll" \
+  -r:"$COM_MANAGED/UnityEngine.dll" \
+  -r:"$COM_MANAGED/UnityEngine.CoreModule.dll" \
+  -out:Contents/Resources/Data/Managed/Rewired_OSX.dll \
+  src/Rewired_OSX.cs
+
+chmod 755 Contents/Resources/Data/Managed/Rewired_OSX.dll
+xattr -c Contents/Resources/Data/Managed/Rewired_OSX.dll
+```
+
+*(Expect one harmless `CS0414` warning for unused `_configVars` field. The output filename **must** be `Rewired_OSX.dll` so `[assembly: InternalsVisibleTo("Rewired_OSX")]` in `Rewired_Core.dll` grants access to internal types.)*
+
+---
+
+## 6. Mandatory Verification Checklist
+
+After any rebuild or update:
+
+1. **Binaries, metadata & assemblies:**
+   - `file Contents/Frameworks/libSDL3.dylib` → shows both `x86_64` and `arm64`.
+   - `otool -L Contents/Frameworks/libSDL3.dylib` → only `/System/Library/...` and `/usr/lib/...` (no `/opt/homebrew` or `/Users/...`).
+   - `codesign -dvvv Contents/Frameworks/libSDL3.dylib` → valid signature.
+   - `xattr -l Contents/Frameworks/libSDL3.dylib Contents/Resources/gamecontrollerdb.txt Contents/Resources/Data/Managed/Rewired_OSX.dll` → no `com.apple.quarantine`.
+   - `monodis --assemblyref Contents/Resources/Data/Managed/Rewired_OSX.dll` → references only `Rewired_Core 1.0`, `mscorlib 4.0`, `System.Core 4.0`, `System 4.0`, `UnityEngine.CoreModule`.
+   - `monodis --typedef Contents/Resources/Data/Managed/Rewired_OSX.dll` → contains `Rewired.Utils.Platforms.OSX.Main` and `Rewired.InputManagers.Initializer`.
+2. **`x86_64` Rosetta 2 C test against `libSDL3.dylib`:**
+   - Compile a small C harness with `clang -arch x86_64` using `dlopen("Contents/Frameworks/libSDL3.dylib")`.
+   - Assert `SDL_InitSubSystem(SDL_INIT_GAMEPAD)` succeeds without `SDL_INIT_VIDEO`, `SDL_AddGamepadMappingsFromFile("Contents/Resources/gamecontrollerdb.txt") > 0`, and `SDL_AttachVirtualJoystick` round-trips axes, buttons, and rumble for Xbox One (`045e:02ea`), Xbox Series X (`045e:0b13`), PS4 v1/v2 (`054c:05c4`, `054c:09cc`), PS5 DualSense/Edge (`054c:0ce6`, `054c:0df2`), PS3 (`054c:0268`), and Generic Standard (`0000:0000`).
+3. **`x86_64` Rosetta 2 embedded-Mono runtime test:**
+   - Mirror `Contents/MacOS/test_host` with symlinks to `Frameworks` and `Resources` so `@executable_path/../Frameworks/libSDL3.dylib` is resolved identically to the real game via `Frameworks/MonoBleedingEdge/MonoEmbedRuntime/osx/libmonobdwgc-2.0.dylib`.
+   - Verify `Rewired.Utils.Platforms.OSX.Main.GetPlatformInitializer()`, `Sdl3PlatformInputManager.Initialize()`, connect/disconnect events, canonical names, non-empty unique `Guid`s, 6-axis/15-button `FillData` (un-inverted Y, touchpad-to-Back, raw hat fallback), 2-motor rumble/stop, and `OnDestroy()`.
+4. **In-game physical controller check:**
+   - Disable Steam Input (**Children of Morta → Properties → Controller → Disable Steam Input**) and verify physical controller input, button glyphs, and vibration.
+5. **Cleanup:** Remove all temporary files from `/tmp/`.
