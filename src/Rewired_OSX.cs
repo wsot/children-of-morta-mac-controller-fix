@@ -104,6 +104,12 @@ namespace Rewired.InputManagers
         internal const int SDL_GAMEPAD_TYPE_PS3 = 4;
         internal const int SDL_GAMEPAD_TYPE_PS4 = 5;
         internal const int SDL_GAMEPAD_TYPE_PS5 = 6;
+        internal const int SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO = 7;
+        internal const int SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT = 8;
+        internal const int SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT = 9;
+        internal const int SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR = 10;
+        internal const int SDL_GAMEPAD_TYPE_GAMECUBE = 11;
+        internal const int SDL_GAMEPAD_TYPE_STEAM = 12;
 
         internal const int SDL_GAMEPAD_AXIS_LEFTX = 0;
         internal const int SDL_GAMEPAD_AXIS_LEFTY = 1;
@@ -137,6 +143,9 @@ namespace Rewired.InputManagers
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.I1)]
         internal static extern bool SDL_SetHint(string name, string value);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern IntPtr SDL_GetHint(string name);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.I1)]
@@ -207,6 +216,12 @@ namespace Rewired.InputManagers
         internal static extern uint SDL_GetGamepadProperties(IntPtr gamepad);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern ulong SDL_GetGamepadSteamHandle(IntPtr gamepad);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SDL_GetGamepadPlayerIndex(IntPtr gamepad);
+
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
         internal static extern IntPtr SDL_OpenJoystick(uint instanceId);
 
         [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
@@ -275,6 +290,350 @@ namespace Rewired.InputManagers
         internal static string GetErrorString()
         {
             return ReadUtf8(SDL_GetError());
+        }
+
+        internal static string GetHintString(string name)
+        {
+            string val = ReadUtf8(SDL_GetHint(name));
+            if (!string.IsNullOrEmpty(val)) return val;
+            return Environment.GetEnvironmentVariable(name) ?? string.Empty;
+        }
+    }
+
+    internal static class DeviceIgnoreFilter
+    {
+        internal static bool IsIgnored(ushort vid, ushort pid)
+        {
+            string ignoreSpec = Sdl3.GetHintString("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+            if (string.IsNullOrEmpty(ignoreSpec)) return false;
+            string exceptSpec = Sdl3.GetHintString("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT");
+            return IsIgnored(vid, pid, ignoreSpec, exceptSpec);
+        }
+
+        internal static bool IsIgnored(ushort vid, ushort pid, string ignoreSpec, string exceptSpec)
+        {
+            if (string.IsNullOrEmpty(ignoreSpec)) return false;
+            if (!MatchesList(vid, pid, ignoreSpec)) return false;
+            if (!string.IsNullOrEmpty(exceptSpec) && MatchesList(vid, pid, exceptSpec)) return false;
+            return true;
+        }
+
+        private static bool MatchesList(ushort vid, ushort pid, string spec)
+        {
+            if (string.IsNullOrEmpty(spec)) return false;
+
+            string resolved = spec.Trim();
+            if (resolved.Length == 0) return false;
+
+            if (resolved[0] == '@')
+            {
+                string path = resolved.Substring(1).Trim();
+                if (path.Length == 0) return false;
+                try
+                {
+                    if (!File.Exists(path)) return false;
+                    resolved = File.ReadAllText(path);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            string[] tokens = resolved.Split(new char[] { ',', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string token = tokens[i].Trim();
+                if (token.Length == 0) continue;
+
+                if (token == "*") return true;
+                if (vid == 0 && pid == 0) continue;
+
+                int slash = token.IndexOf('/');
+                if (slash >= 0)
+                {
+                    string vidStr = token.Substring(0, slash).Trim();
+                    string pidStr = token.Substring(slash + 1).Trim();
+                    ushort entryVid;
+                    ushort entryPid;
+                    if (!TryParseHexUShort(vidStr, out entryVid) || !TryParseHexUShort(pidStr, out entryPid))
+                    {
+                        continue;
+                    }
+                    if (entryVid == 0 && entryPid == 0) continue;
+                    if ((entryVid == 0 || entryVid == vid) && (entryPid == 0 || entryPid == pid))
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    ushort entryVid;
+                    if (TryParseHexUShort(token, out entryVid) && entryVid != 0 && entryVid == vid)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryParseHexUShort(string text, out ushort value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            string s = text.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(2);
+            }
+            if (s.Length == 0) return false;
+            return ushort.TryParse(s, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out value);
+        }
+    }
+
+    internal static class SteamInputBridge
+    {
+        private const int InitRetryCooldown = 30;
+
+        private static bool _typesSearched;
+        private static bool _typesAvailable;
+        private static bool _initialized;
+        private static int _initCooldownFrames;
+
+        private static PropertyInfo _steamManagerInitializedProp;
+        private static MethodInfo _initMethod;
+        private static MethodInfo _shutdownMethod;
+        private static MethodInfo _runFrameMethod;
+        private static MethodInfo _triggerVibrationMethod;
+        private static MethodInfo _getInputTypeMethod;
+        private static MethodInfo _getControllerForGamepadIndexMethod;
+        private static ConstructorInfo _inputHandleCtor;
+        private static FieldInfo _inputHandleField;
+
+        internal static void ResetForTesting()
+        {
+            _typesSearched = false;
+            _typesAvailable = false;
+            _initialized = false;
+            _initCooldownFrames = 0;
+            _steamManagerInitializedProp = null;
+            _initMethod = null;
+            _shutdownMethod = null;
+            _runFrameMethod = null;
+            _triggerVibrationMethod = null;
+            _getInputTypeMethod = null;
+            _getControllerForGamepadIndexMethod = null;
+            _inputHandleCtor = null;
+            _inputHandleField = null;
+        }
+
+        private static void EnsureTypesResolved()
+        {
+            if (_typesSearched) return;
+            _typesSearched = true;
+
+            try
+            {
+                Type steamManagerType = null;
+                Type steamInputType = null;
+                Type inputHandleType = null;
+
+                Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    Assembly asm = assemblies[i];
+                    if (steamManagerType == null)
+                    {
+                        try { steamManagerType = asm.GetType("SteamManager", false); } catch { }
+                    }
+                    if (steamInputType == null)
+                    {
+                        try { steamInputType = asm.GetType("Steamworks.SteamInput", false); } catch { }
+                    }
+                    if (inputHandleType == null)
+                    {
+                        try { inputHandleType = asm.GetType("Steamworks.InputHandle_t", false); } catch { }
+                    }
+                    if (steamManagerType != null && steamInputType != null && inputHandleType != null)
+                    {
+                        break;
+                    }
+                }
+
+                if (steamInputType == null || inputHandleType == null)
+                {
+                    _typesAvailable = false;
+                    return;
+                }
+
+                if (steamManagerType != null)
+                {
+                    _steamManagerInitializedProp = steamManagerType.GetProperty(
+                        "Initialized",
+                        BindingFlags.Public | BindingFlags.Static
+                    );
+                }
+
+                _inputHandleCtor = inputHandleType.GetConstructor(new Type[] { typeof(ulong) });
+                _inputHandleField = inputHandleType.GetField("m_InputHandle", BindingFlags.Public | BindingFlags.Instance);
+
+                BindingFlags staticFlags = BindingFlags.Public | BindingFlags.Static;
+                _initMethod = steamInputType.GetMethod("Init", staticFlags, null, Type.EmptyTypes, null);
+                _shutdownMethod = steamInputType.GetMethod("Shutdown", staticFlags, null, Type.EmptyTypes, null);
+                _runFrameMethod = steamInputType.GetMethod("RunFrame", staticFlags, null, Type.EmptyTypes, null);
+                _triggerVibrationMethod = steamInputType.GetMethod(
+                    "TriggerVibration",
+                    staticFlags,
+                    null,
+                    new Type[] { inputHandleType, typeof(ushort), typeof(ushort) },
+                    null
+                );
+                _getInputTypeMethod = steamInputType.GetMethod(
+                    "GetInputTypeForHandle",
+                    staticFlags,
+                    null,
+                    new Type[] { inputHandleType },
+                    null
+                );
+                _getControllerForGamepadIndexMethod = steamInputType.GetMethod(
+                    "GetControllerForGamepadIndex",
+                    staticFlags,
+                    null,
+                    new Type[] { typeof(int) },
+                    null
+                );
+
+                _typesAvailable = _initMethod != null && _inputHandleCtor != null && _inputHandleField != null;
+            }
+            catch
+            {
+                _typesAvailable = false;
+            }
+        }
+
+        internal static bool EnsureInitialized()
+        {
+            if (_initialized) return true;
+
+            EnsureTypesResolved();
+            if (!_typesAvailable) return false;
+
+            if (_initCooldownFrames > 0)
+            {
+                _initCooldownFrames--;
+                return false;
+            }
+
+            try
+            {
+                if (_steamManagerInitializedProp != null)
+                {
+                    object readyObj = _steamManagerInitializedProp.GetValue(null, null);
+                    if (!(readyObj is bool) || !((bool)readyObj))
+                    {
+                        _initCooldownFrames = InitRetryCooldown;
+                        return false;
+                    }
+                }
+
+                object initResult = _initMethod.Invoke(null, null);
+                if (initResult is bool && (bool)initResult)
+                {
+                    _initialized = true;
+                    return true;
+                }
+
+                _initCooldownFrames = InitRetryCooldown;
+                return false;
+            }
+            catch
+            {
+                _initCooldownFrames = InitRetryCooldown;
+                return false;
+            }
+        }
+
+        internal static void RunFrameIfInitialized()
+        {
+            if (!_initialized || _runFrameMethod == null) return;
+            try
+            {
+                _runFrameMethod.Invoke(null, null);
+            }
+            catch { }
+        }
+
+        internal static bool TryTriggerVibration(ulong steamHandle, ushort lowFreq, ushort highFreq)
+        {
+            if (steamHandle == 0 || !EnsureInitialized() || _triggerVibrationMethod == null || _inputHandleCtor == null)
+            {
+                return false;
+            }
+            try
+            {
+                object boxedHandle = _inputHandleCtor.Invoke(new object[] { steamHandle });
+                _triggerVibrationMethod.Invoke(null, new object[] { boxedHandle, lowFreq, highFreq });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static int TryGetInputType(ulong steamHandle)
+        {
+            if (steamHandle == 0 || !EnsureInitialized() || _getInputTypeMethod == null || _inputHandleCtor == null)
+            {
+                return -1;
+            }
+            try
+            {
+                object boxedHandle = _inputHandleCtor.Invoke(new object[] { steamHandle });
+                object result = _getInputTypeMethod.Invoke(null, new object[] { boxedHandle });
+                if (result == null) return -1;
+                return Convert.ToInt32(result);
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        internal static ulong TryGetControllerForGamepadIndex(int gamepadIndex)
+        {
+            if (gamepadIndex < 0 || !EnsureInitialized() || _getControllerForGamepadIndexMethod == null || _inputHandleField == null)
+            {
+                return 0UL;
+            }
+            try
+            {
+                object result = _getControllerForGamepadIndexMethod.Invoke(null, new object[] { gamepadIndex });
+                if (result == null) return 0UL;
+                object raw = _inputHandleField.GetValue(result);
+                if (raw is ulong) return (ulong)raw;
+                return 0UL;
+            }
+            catch
+            {
+                return 0UL;
+            }
+        }
+
+        internal static void Shutdown()
+        {
+            if (!_initialized) return;
+            try
+            {
+                if (_shutdownMethod != null)
+                {
+                    _shutdownMethod.Invoke(null, null);
+                }
+            }
+            catch { }
+            _initialized = false;
         }
     }
 
@@ -387,6 +746,13 @@ namespace Rewired.InputManagers
                 Sdl3.SDL_SetHint("SDL_JOYSTICK_HIDAPI_XBOX_360", "1");
                 Sdl3.SDL_SetHint("SDL_JOYSTICK_IOKIT", "1");
 
+                string allowSteamEnv = Environment.GetEnvironmentVariable("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD");
+                string vgpInfoEnv = Environment.GetEnvironmentVariable("SteamVirtualGamepadInfo");
+                if (string.IsNullOrEmpty(allowSteamEnv) && !string.IsNullOrEmpty(vgpInfoEnv))
+                {
+                    Sdl3.SDL_SetHint("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
+                }
+
                 if (!Sdl3.SDL_InitSubSystem(Sdl3.SDL_INIT_GAMEPAD))
                 {
                     LogError("Rewired_OSX (SDL3): SDL_InitSubSystem(SDL_INIT_GAMEPAD) failed: " + Sdl3.GetErrorString());
@@ -419,6 +785,21 @@ namespace Rewired.InputManagers
             if (!_initialized) return;
 
             ScanAndUpdateDevices();
+
+            bool hasSteamGamepad = false;
+            for (int i = 0; i < _joysticks.Count; i++)
+            {
+                if (_joysticks[i].SteamHandle != 0)
+                {
+                    hasSteamGamepad = true;
+                    break;
+                }
+            }
+            if (hasSteamGamepad)
+            {
+                SteamInputBridge.RunFrameIfInitialized();
+            }
+
             for (int i = 0; i < _joysticks.Count; i++)
             {
                 _joysticks[i].Update();
@@ -437,6 +818,8 @@ namespace Rewired.InputManagers
             }
             _joysticks.Clear();
             _ignoredIds.Clear();
+
+            SteamInputBridge.Shutdown();
 
             if (_initialized)
             {
@@ -561,6 +944,60 @@ namespace Rewired.InputManagers
                 }
             }
 
+            // Dynamic Steam Virtual Gamepad hot-update pass
+            for (int i = _joysticks.Count - 1; i >= 0; i--)
+            {
+                Sdl3Joystick joy = _joysticks[i];
+                if (!joy.IsGamepad || !activeIds.Contains(joy.SdlInstanceId))
+                {
+                    continue;
+                }
+
+                ulong currentHandle = Sdl3.SDL_GetGamepadSteamHandle(joy.Handle);
+                if (currentHandle == 0 && joy.IsSteamVirtual)
+                {
+                    int pIdx = Sdl3.SDL_GetGamepadPlayerIndex(joy.Handle);
+                    if (pIdx >= 0)
+                    {
+                        currentHandle = SteamInputBridge.TryGetControllerForGamepadIndex(pIdx);
+                    }
+                }
+
+                if (currentHandle != 0)
+                {
+                    SteamInputBridge.EnsureInitialized();
+                }
+
+                if (currentHandle != joy.SteamHandle)
+                {
+                    joy.SetSteamHandle(currentHandle);
+                }
+
+                if (joy.IsSteamVirtual || currentHandle != 0)
+                {
+                    string rawName = Sdl3.ReadUtf8(Sdl3.SDL_GetGamepadName(joy.Handle));
+                    ushort vid = Sdl3.SDL_GetGamepadVendor(joy.Handle);
+                    ushort pid = Sdl3.SDL_GetGamepadProduct(joy.Handle);
+                    int gtype = Sdl3.SDL_GetGamepadType(joy.Handle);
+                    int rtype = Sdl3.SDL_GetRealGamepadType(joy.Handle);
+                    int steamInputType = currentHandle != 0 ? SteamInputBridge.TryGetInputType(currentHandle) : -1;
+                    string updatedName = ResolveCanonicalName(rawName, rtype, gtype, vid, pid, steamInputType);
+
+                    if (!string.Equals(updatedName, joy.name, StringComparison.Ordinal) ||
+                        (currentHandle != 0 && !joy.SupportsVibration))
+                    {
+                        _joysticks.RemoveAt(i);
+                        ControllerDisconnectedEventArgs args = joy.ToControllerDisconnectedEventArgs();
+                        joy.Dispose();
+                        changed = true;
+                        if (_DeviceDisconnectedEvent != null)
+                        {
+                            _DeviceDisconnectedEvent(args);
+                        }
+                    }
+                }
+            }
+
             // Connect pass
             for (int i = 0; i < orderedIds.Count; i++)
             {
@@ -598,6 +1035,21 @@ namespace Rewired.InputManagers
             return null;
         }
 
+        internal static bool IsSteamVirtualGamepadContext(ushort vid, ushort pid, ulong steamHandle)
+        {
+            if (steamHandle != 0) return true;
+            if (vid == 0x28de && pid == 0x11ff) return true;
+            if (vid == 0x045e && pid == 0x028e)
+            {
+                if (!string.IsNullOrEmpty(Sdl3.GetHintString("SteamVirtualGamepadInfo")) ||
+                    Sdl3.GetHintString("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD") == "1")
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private Sdl3Joystick TryOpenDevice(uint instanceId)
         {
             bool isGamepad = Sdl3.SDL_IsGamepad(instanceId);
@@ -608,6 +1060,9 @@ namespace Rewired.InputManagers
             int gtype = Sdl3.SDL_GAMEPAD_TYPE_UNKNOWN;
             int rtype = Sdl3.SDL_GAMEPAD_TYPE_UNKNOWN;
             bool supportsRumble = false;
+            ulong steamHandle = 0;
+            int steamInputType = -1;
+            bool isSteamVirtual = false;
 
             if (isGamepad)
             {
@@ -621,11 +1076,37 @@ namespace Rewired.InputManagers
                 rtype = Sdl3.SDL_GetRealGamepadType(handle);
                 uint props = Sdl3.SDL_GetGamepadProperties(handle);
                 supportsRumble = props != 0 && Sdl3.SDL_GetBooleanProperty(props, Sdl3.SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false);
+
+                steamHandle = Sdl3.SDL_GetGamepadSteamHandle(handle);
+                if (steamHandle == 0 && IsSteamVirtualGamepadContext(vid, pid, 0))
+                {
+                    int pIdx = Sdl3.SDL_GetGamepadPlayerIndex(handle);
+                    if (pIdx >= 0)
+                    {
+                        steamHandle = SteamInputBridge.TryGetControllerForGamepadIndex(pIdx);
+                    }
+                }
+                if (steamHandle != 0)
+                {
+                    SteamInputBridge.EnsureInitialized();
+                    steamInputType = SteamInputBridge.TryGetInputType(steamHandle);
+                }
+                isSteamVirtual = IsSteamVirtualGamepadContext(vid, pid, steamHandle);
+                supportsRumble = supportsRumble || steamHandle != 0 || isSteamVirtual;
             }
             else
             {
                 handle = Sdl3.SDL_OpenJoystick(instanceId);
                 if (handle == IntPtr.Zero) return null;
+
+                vid = Sdl3.SDL_GetJoystickVendor(handle);
+                pid = Sdl3.SDL_GetJoystickProduct(handle);
+                if (DeviceIgnoreFilter.IsIgnored(vid, pid))
+                {
+                    Sdl3.SDL_CloseJoystick(handle);
+                    _ignoredIds.Add(instanceId);
+                    return null;
+                }
 
                 int axes = Sdl3.SDL_GetNumJoystickAxes(handle);
                 int buttons = Sdl3.SDL_GetNumJoystickButtons(handle);
@@ -637,13 +1118,11 @@ namespace Rewired.InputManagers
                 }
 
                 rawName = Sdl3.ReadUtf8(Sdl3.SDL_GetJoystickName(handle));
-                vid = Sdl3.SDL_GetJoystickVendor(handle);
-                pid = Sdl3.SDL_GetJoystickProduct(handle);
                 uint props = Sdl3.SDL_GetJoystickProperties(handle);
                 supportsRumble = props != 0 && Sdl3.SDL_GetBooleanProperty(props, Sdl3.SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false);
             }
 
-            string canonicalName = ResolveCanonicalName(rawName, rtype, gtype, vid, pid);
+            string canonicalName = ResolveCanonicalName(rawName, rtype, gtype, vid, pid, steamInputType);
             Guid instanceGuid = BuildUniqueInstanceGuid(instanceId, vid, pid);
 
             var hwInfo = new BridgedControllerHWInfo();
@@ -690,7 +1169,9 @@ namespace Rewired.InputManagers
                 canonicalName,
                 hwInfo,
                 instanceGuid,
-                map
+                map,
+                steamHandle,
+                isSteamVirtual
             );
         }
 
@@ -744,33 +1225,48 @@ namespace Rewired.InputManagers
 
         internal static string ResolveCanonicalName(string rawName, int rtype, int gtype, ushort vid, ushort pid)
         {
-            bool isPs4 = rtype == Sdl3.SDL_GAMEPAD_TYPE_PS4 || gtype == Sdl3.SDL_GAMEPAD_TYPE_PS4 ||
-                         (vid == 0x054c && (pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0));
-            bool isPs5 = rtype == Sdl3.SDL_GAMEPAD_TYPE_PS5 || gtype == Sdl3.SDL_GAMEPAD_TYPE_PS5 ||
-                         (vid == 0x054c && (pid == 0x0ce6 || pid == 0x0df2));
-            if (isPs4 || isPs5)
+            return ResolveCanonicalName(rawName, rtype, gtype, vid, pid, -1);
+        }
+
+        internal static string ResolveCanonicalName(string rawName, int rtype, int gtype, ushort vid, ushort pid, int steamInputType)
+        {
+            bool isPs4OrPs5 = gtype == Sdl3.SDL_GAMEPAD_TYPE_PS4 || gtype == Sdl3.SDL_GAMEPAD_TYPE_PS5 ||
+                              steamInputType == 5 /* k_ESteamInputType_PS4Controller */ ||
+                              steamInputType == 13 /* k_ESteamInputType_PS5Controller */ ||
+                              rtype == Sdl3.SDL_GAMEPAD_TYPE_PS4 || rtype == Sdl3.SDL_GAMEPAD_TYPE_PS5 ||
+                              (vid == 0x054c && (pid == 0x05c4 || pid == 0x09cc || pid == 0x0ba0 || pid == 0x0ce6 || pid == 0x0df2));
+            if (isPs4OrPs5)
             {
                 return "Sony DualShock 4";
             }
 
-            bool isPs3 = rtype == Sdl3.SDL_GAMEPAD_TYPE_PS3 || gtype == Sdl3.SDL_GAMEPAD_TYPE_PS3 ||
+            bool isPs3 = gtype == Sdl3.SDL_GAMEPAD_TYPE_PS3 ||
+                         steamInputType == 12 /* k_ESteamInputType_PS3Controller */ ||
+                         rtype == Sdl3.SDL_GAMEPAD_TYPE_PS3 ||
                          (vid == 0x054c && pid == 0x0268);
             if (isPs3)
             {
                 return "Sony DualShock 3";
             }
 
-            bool isXboxOneOrSeries = rtype == Sdl3.SDL_GAMEPAD_TYPE_XBOXONE || gtype == Sdl3.SDL_GAMEPAD_TYPE_XBOXONE ||
-                                     (vid == 0x045e && (
-                                         pid == 0x02d1 || pid == 0x02dd || pid == 0x02e0 || pid == 0x02e3 ||
-                                         pid == 0x02ea || pid == 0x02fd || pid == 0x0b00 || pid == 0x0b05 ||
-                                         pid == 0x0b12 || pid == 0x0b13 || pid == 0x0b20 || pid == 0x0b22));
-            if (isXboxOneOrSeries)
+            bool isXboxOneOrSeriesOrSteam = gtype == Sdl3.SDL_GAMEPAD_TYPE_XBOXONE || gtype == Sdl3.SDL_GAMEPAD_TYPE_STEAM ||
+                                            steamInputType == 3 /* k_ESteamInputType_XBoxOneController */ ||
+                                            steamInputType == 1 /* k_ESteamInputType_SteamController */ ||
+                                            steamInputType == 14 /* k_ESteamInputType_SteamDeckController */ ||
+                                            rtype == Sdl3.SDL_GAMEPAD_TYPE_XBOXONE || rtype == Sdl3.SDL_GAMEPAD_TYPE_STEAM ||
+                                            (vid == 0x045e && (
+                                                pid == 0x02d1 || pid == 0x02dd || pid == 0x02e0 || pid == 0x02e3 ||
+                                                pid == 0x02ea || pid == 0x02fd || pid == 0x0b00 || pid == 0x0b05 ||
+                                                pid == 0x0b12 || pid == 0x0b13 || pid == 0x0b20 || pid == 0x0b22)) ||
+                                            (vid == 0x28de && (pid == 0x1102 || pid == 0x1142 || pid == 0x1205 || pid == 0x11ff));
+            if (isXboxOneOrSeriesOrSteam)
             {
                 return "Xbox One Controller";
             }
 
-            bool isXbox360 = rtype == Sdl3.SDL_GAMEPAD_TYPE_XBOX360 || gtype == Sdl3.SDL_GAMEPAD_TYPE_XBOX360 ||
+            bool isXbox360 = gtype == Sdl3.SDL_GAMEPAD_TYPE_XBOX360 ||
+                             steamInputType == 2 /* k_ESteamInputType_XBox360Controller */ ||
+                             rtype == Sdl3.SDL_GAMEPAD_TYPE_XBOX360 ||
                              (vid == 0x045e && (pid == 0x028e || pid == 0x028f || pid == 0x02a1 || pid == 0x0719));
             if (isXbox360)
             {
@@ -846,6 +1342,8 @@ namespace Rewired.InputManagers
         private readonly BridgedControllerHWInfo _hwInfo;
         private readonly Guid _instanceGuid;
         private readonly HardwareJoystickMap_InputManager _hardwareMap;
+        private ulong _steamHandle;
+        private readonly bool _isSteamVirtual;
 
         private int _unityId = -1;
         private readonly float[] _axisValues = new float[AxisCount];
@@ -864,7 +1362,9 @@ namespace Rewired.InputManagers
             string name,
             BridgedControllerHWInfo hwInfo,
             Guid instanceGuid,
-            HardwareJoystickMap_InputManager hardwareMap)
+            HardwareJoystickMap_InputManager hardwareMap,
+            ulong steamHandle,
+            bool isSteamVirtual)
         {
             _rewiredId = rewiredId;
             _inputManagerId = inputManagerId;
@@ -875,9 +1375,21 @@ namespace Rewired.InputManagers
             _hwInfo = hwInfo;
             _instanceGuid = instanceGuid;
             _hardwareMap = hardwareMap;
+            _steamHandle = steamHandle;
+            _isSteamVirtual = isSteamVirtual;
         }
 
         public uint SdlInstanceId { get { return _sdlInstanceId; } }
+        internal IntPtr Handle { get { return _handle; } }
+        internal bool IsGamepad { get { return _isGamepad; } }
+        internal bool IsSteamVirtual { get { return _isSteamVirtual; } }
+        internal ulong SteamHandle { get { return _steamHandle; } }
+        internal bool SupportsVibration { get { return _hwInfo.hw_supportsVibration; } }
+
+        internal void SetSteamHandle(ulong handle)
+        {
+            _steamHandle = handle;
+        }
         public int rewiredId { get { return _rewiredId; } }
         public int inputManagerId { get { return _inputManagerId; } }
         public string name { get { return _name; } }
@@ -1078,6 +1590,10 @@ namespace Rewired.InputManagers
 
             _lowMotor = 0f;
             _highMotor = 0f;
+            if (_steamHandle != 0 && SteamInputBridge.TryTriggerVibration(_steamHandle, 0, 0))
+            {
+                return;
+            }
             if (_hwInfo.hw_supportsVibration)
             {
                 if (_isGamepad) Sdl3.SDL_RumbleGamepad(_handle, 0, 0, 0);
@@ -1089,6 +1605,10 @@ namespace Rewired.InputManagers
         {
             ushort low = (ushort)Math.Round(_lowMotor * 65535f);
             ushort high = (ushort)Math.Round(_highMotor * 65535f);
+            if (_steamHandle != 0 && SteamInputBridge.TryTriggerVibration(_steamHandle, low, high))
+            {
+                return;
+            }
             uint duration = (low == 0 && high == 0) ? 0u : 60000u;
 
             if (_isGamepad) Sdl3.SDL_RumbleGamepad(_handle, low, high, duration);

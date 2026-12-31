@@ -1,10 +1,11 @@
 ## Children of Morta (Steam Version) macOS Controller Fix
 
-These files restore modern **Xbox**, **PS4**, **PS5**, **PS3**, and **generic macOS / HID** controller support (over Bluetooth or USB, including dual-motor vibration and native Xbox/PlayStation button prompts) for **Children of Morta** on recent versions of macOS.
+These files restore modern **Xbox**, **PS4**, **PS5**, **PS3**, **generic macOS / HID**, and **Steam Input** controller support (over Bluetooth or USB, including dual-motor vibration and native Xbox/PlayStation button prompts) for **Children of Morta** on recent versions of macOS.
 
 ### Supported Controllers
 - **Xbox:** Xbox 360, Xbox One, Xbox Series X|S, and Elite controllers (Xbox button prompts)
 - **PlayStation:** PS4 (DualShock 4 v1/v2, Wireless Adapter), PS5 (DualSense and DualSense Edge), and PS3 (DualShock 3) — automatically enables PlayStation button prompts (touchpad click on PS4/PS5 also maps to Back/Share)
+- **Steam Input:** Works with Steam Input **enabled or disabled** — supports Steam Input controller remapping, Steam Controller, Steam Deck / Remote Play, automatic Xbox/PlayStation button glyphs via `SteamVirtualGamepadInfo` and `ISteamInput`, and dual-motor vibration routed through `ISteamInput::TriggerVibration` on macOS
 - **Generic / macOS:** Apple MFi / `GameController.framework` controllers, `SDL_GameControllerDB` controllers (e.g., 8BitDo, Logitech, Switch Pro), and raw generic USB/Bluetooth HID joysticks (Xbox fallback prompts)
 
 ### What's Included
@@ -43,8 +44,12 @@ The game executable, `UnityPlayer.dylib`, `Rewired_Core.dll`, `Assembly-CSharp.d
      "$COM_CONTENTS/Resources/Data/Managed/Rewired_OSX.dll"
    ```
 
-5. Disable Steam Input for Children of Morta so Steam doesn't interfere with native SDL3 controller handling (double inputs or wrong glyphs):
-   - Right-click **Children of Morta** in Steam → **Properties** → **Controller** → select **Disable Steam Input**.
+### Steam Input
+The fix works out of the box with Steam Input **enabled** or **disabled**:
+- **Steam Input enabled:** Respects `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD`, `SDL_GAMECONTROLLER_IGNORE_DEVICES` / `_EXCEPT` (preventing double inputs), and `SteamVirtualGamepadInfo`, resolves the underlying controller's Xbox/PlayStation button glyphs (and refreshes them dynamically if Steam updates the virtual gamepad slot), and routes dual-motor vibration through Steamworks `ISteamInput::TriggerVibration`.
+- **Steam Input disabled:** Uses direct native SDL3 HIDAPI / MFi / IOKit access.
+
+> **macOS Troubleshooting:** If Steam Input virtual controllers do not respond, check **System Settings → Privacy & Security → Input Monitoring** (and **Bluetooth**, if wireless) for **Steam**, or disable Steam Input for Children of Morta (**Properties → Controller → Disable Steam Input**) to use direct native SDL3 mode.
 
 ### Uninstalling / Reverting
 Restore the original `Rewired_OSX.dll.orig` backup and remove `libSDL3.dylib` and `gamecontrollerdb.txt`:
