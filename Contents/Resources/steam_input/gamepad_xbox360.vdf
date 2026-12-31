@@ -1,0 +1,363 @@
+"controller_mappings"
+{
+	"version"		"3"
+	"revision"		"1"
+	"title"		"Standard Gamepad (Steam Input)"
+	"description"		"Default native Steam Input gamepad bindings for Children of Morta."
+	"creator"		"0"
+	"progenitor"		""
+	"url"		""
+	"export_type"		"personal_local"
+	"controller_type"		"controller_xbox360"
+	"major_revision"		"1"
+	"minor_revision"		"0"
+	"Timestamp"		"1700000000"
+	"actions"
+	{
+		"Gamepad"
+		{
+			"title"		"#Set_Gamepad"
+			"legacy_set"		"0"
+			"StickPadGyro"
+			{
+				"LeftStick"
+				{
+					"title"		"#Action_LeftStick"
+					"input_mode"		"joystick_move"
+				}
+				"RightStick"
+				{
+					"title"		"#Action_RightStick"
+					"input_mode"		"joystick_move"
+				}
+			}
+			"AnalogTrigger"
+			{
+				"LeftTrigger"
+				{
+					"title"		"#Action_LeftTrigger"
+				}
+				"RightTrigger"
+				{
+					"title"		"#Action_RightTrigger"
+				}
+			}
+			"Button"
+			{
+				"South"		"#Action_South"
+				"East"		"#Action_East"
+				"West"		"#Action_West"
+				"North"		"#Action_North"
+				"LeftBumper"		"#Action_LeftBumper"
+				"RightBumper"		"#Action_RightBumper"
+				"Back"		"#Action_Back"
+				"Start"		"#Action_Start"
+				"LeftStickClick"		"#Action_LeftStickClick"
+				"RightStickClick"		"#Action_RightStickClick"
+				"DPadUp"		"#Action_DPadUp"
+				"DPadRight"		"#Action_DPadRight"
+				"DPadDown"		"#Action_DPadDown"
+				"DPadLeft"		"#Action_DPadLeft"
+			}
+		}
+	}
+	"localization"
+	{
+		"english"
+		{
+			"title"		"Standard Gamepad (Steam Input)"
+			"description"		"Default native Steam Input gamepad bindings for Children of Morta."
+			"Set_Gamepad"		"Gamepad"
+			"Action_LeftStick"		"Left Stick (Move)"
+			"Action_RightStick"		"Right Stick (Aim)"
+			"Action_LeftTrigger"		"Left Trigger (LT / L2)"
+			"Action_RightTrigger"		"Right Trigger (RT / R2)"
+			"Action_South"		"A / Cross"
+			"Action_East"		"B / Circle"
+			"Action_West"		"X / Square"
+			"Action_North"		"Y / Triangle"
+			"Action_LeftBumper"		"LB / L1"
+			"Action_RightBumper"		"RB / R1"
+			"Action_Back"		"View / Share / Back"
+			"Action_Start"		"Menu / Options / Start"
+			"Action_LeftStickClick"		"Left Stick Click (L3)"
+			"Action_RightStickClick"		"Right Stick Click (R3)"
+			"Action_DPadUp"		"D-Pad Up"
+			"Action_DPadRight"		"D-Pad Right"
+			"Action_DPadDown"		"D-Pad Down"
+			"Action_DPadLeft"		"D-Pad Left"
+		}
+	}
+	"group"
+	{
+		"id"		"0"
+		"mode"		"four_buttons"
+		"inputs"
+		{
+			"button_a"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad South"
+						}
+					}
+				}
+			}
+			"button_b"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad East"
+						}
+					}
+				}
+			}
+			"button_x"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad West"
+						}
+					}
+				}
+			}
+			"button_y"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad North"
+						}
+					}
+				}
+			}
+		}
+	}
+	"group"
+	{
+		"id"		"1"
+		"mode"		"dpad"
+		"inputs"
+		{
+			"dpad_north"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad DPadUp"
+						}
+					}
+				}
+			}
+			"dpad_east"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad DPadRight"
+						}
+					}
+				}
+			}
+			"dpad_south"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad DPadDown"
+						}
+					}
+				}
+			}
+			"dpad_west"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad DPadLeft"
+						}
+					}
+				}
+			}
+		}
+	}
+	"group"
+	{
+		"id"		"2"
+		"mode"		"joystick_move"
+		"inputs"
+		{
+			"click"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad LeftStickClick"
+						}
+					}
+				}
+			}
+		}
+		"gameactions"
+		{
+			"Gamepad"		"LeftStick"
+		}
+	}
+	"group"
+	{
+		"id"		"3"
+		"mode"		"joystick_move"
+		"inputs"
+		{
+			"click"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad RightStickClick"
+						}
+					}
+				}
+			}
+		}
+		"gameactions"
+		{
+			"Gamepad"		"RightStick"
+		}
+	}
+	"group"
+	{
+		"id"		"4"
+		"mode"		"trigger"
+		"inputs"
+		{
+		}
+		"gameactions"
+		{
+			"Gamepad"		"LeftTrigger"
+		}
+	}
+	"group"
+	{
+		"id"		"5"
+		"mode"		"trigger"
+		"inputs"
+		{
+		}
+		"gameactions"
+		{
+			"Gamepad"		"RightTrigger"
+		}
+	}
+	"group"
+	{
+		"id"		"6"
+		"mode"		"switches"
+		"inputs"
+		{
+			"left_bumper"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad LeftBumper"
+						}
+					}
+				}
+			}
+			"right_bumper"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad RightBumper"
+						}
+					}
+				}
+			}
+			"button_menu"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad Back"
+						}
+					}
+				}
+			}
+			"button_escape"
+			{
+				"activators"
+				{
+					"Full_Press"
+					{
+						"bindings"
+						{
+							"binding"		"game_action Gamepad Start"
+						}
+					}
+				}
+			}
+		}
+	}
+	"preset"
+	{
+		"id"		"0"
+		"name"		"Gamepad"
+		"group_source_bindings"
+		{
+			"0"		"button_diamond active"
+			"1"		"dpad active"
+			"2"		"joystick active"
+			"3"		"right_joystick active"
+			"4"		"left_trigger active"
+			"5"		"right_trigger active"
+			"6"		"switch active"
+		}
+	}
+	"settings"
+	{
+	}
+}
